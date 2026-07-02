@@ -1,156 +1,113 @@
-# FDTD Electromagnetic Wave Simulator — GPU Accelerated
+# fdtd-sim — GPU-first FDTD Electromagnetic Simulator
 
-A complete optimization pipeline for the Finite-Difference Time-Domain (FDTD) electromagnetic solver, progressing from naive Python loops to highly optimized GPU kernels. **9 implementations** benchmarked on Tesla P100 and Tesla T4.
+A modular 2D FDTD (TM-mode) electromagnetic solver built on **CuPy raw CUDA
+kernels**, with a NumPy fallback so the same code runs anywhere, and a
+**web frontend** that streams live field data from a GPU server to the
+browser.
 
-**Authors:** Vraj Patel (241110080), Vardhman Dwivedi (241060033)  
-**Course:** IDC 606 — Fast Computational Hydrodynamics, IIT Kanpur  
-**Instructor:** Prof. Mahendra K. Verma
-
----
-
-## Live Demos
-
-- **[Interactive FDTD Simulator](https://vrajb24.github.io/fdtd-gpu-optimization/)** — run the simulation in your browser with adjustable parameters
-
-
----
-
-## Results at a Glance
-
-### 9-Version Performance Comparison (Kaggle P100, 200x200 grid, 400 steps)
-
-| Version | Time | ms/step | Speedup vs Loops |
-|---------|------|---------|:---:|
-| Explicit Python Loops | 48.3 s | 120.66 | 1x |
-| NumPy Vectorized | 186 ms | 0.465 | **259x** |
-| NVIDIA Warp v1 | 59 ms | 0.147 | 823x |
-| NVIDIA Warp v2 | 31 ms | 0.077 | 1,565x |
-| Warp Pure (no I/O) | 24 ms | 0.059 | 2,053x |
-| CuPy RawKernel | 12 ms | 0.029 | 4,098x |
-| CuPy Pure | 6.7 ms | 0.017 | 7,198x |
-| CUDA C (full) | 6.5 ms | 0.016 | 7,451x |
-| **CUDA C (pure)** | **4.0 ms** | **0.010** | **12,073x** |
-
-### CuPy Optimization Results
-
-After profiling identified that **77% of GPU time was spent on energy computation** (not physics), two targeted optimizations achieved an additional **8x speedup**:
-
-| Version | P100 | T4 |
-|---------|:---:|:---:|
-| CuPy Original (V2) | 0.185 ms/step | 0.280 ms/step |
-| **CuPy Optimized (V3)** | **0.023 ms/step** | **0.031 ms/step** |
-| **Speedup** | **7.9x** | **8.9x** |
-
-Optimizations applied:
-1. **Warp-shuffle energy reduction** — `__shfl_down_sync` reduces 40,000 `atomicAdd` to 175 (one per block)
-2. **Batched energy** — compute every 40 steps instead of every step (11 syncs vs 400)
-
----
-
-## Simulation
-
-The solver implements 2D TM-mode FDTD with:
-- Yee staggered grid (E_z, H_x, H_y)
-- Leap-frog time stepping
-- PEC (metallic) cavity boundaries
-- Gaussian pulse source
-- Arbitrary PEC obstacle support (interactive GUI drawing tool)
-
-![Ez Field Snapshots](media/composite_snapshots.png)
-
----
-
-## Project Structure
+Grew out of a course project ([archive/](archive/README_course.md)) that
+benchmarked 9 implementations of the same solver from Python loops to raw
+CUDA C (12,073× speedup); this repo is its production-shaped successor.
 
 ```
-fdtd-em-gpu/
-├── notebooks/                        # Clean notebooks (run on Colab/Kaggle)
-│   ├── 01_all_versions.ipynb         # All 9 versions: Loops → NumPy → Warp → CuPy → CUDA C
-│   ├── 02_cupy_deep_dive.ipynb       # CuPy end-to-end with operation annotations
-│   ├── 03_cupy_profiler.ipynb        # Per-operation GPU profiling
-│   ├── 04_cupy_optimized.ipynb       # Shuffle reduction + batched energy
-│   └── 05_shared_memory_1000x1000.ipynb  # Shared memory experiment
-│
-├── results/                          # Executed notebooks with outputs
-│   ├── kaggle_p100/                  # Tesla P100 results
-│   │   ├── all_versions.ipynb
-│   │   ├── cupy_optimized.ipynb
-│   │   └── profile/                  # JSON + PNG profiling data
-│   └── colab_t4/                     # Tesla T4 results
-│       ├── all_versions.ipynb
-│       ├── cupy_optimized.ipynb
-│       └── profile/
-│
-├── media/                            # Images and video
-│   ├── fdtd_animation.mp4           # Simulation video with PEC obstacle
-│   ├── composite_snapshots.png
-│   └── energy_conservation.png
-│
-├── video_generator/
-│   └── fdtd_video_generator.py      # MP4 generator with GUI obstacle drawing
-│
-├── docs/                            # GitHub Pages serves from here
-│   ├── index.html                   # Interactive FDTD simulator
-│   └── fdtd_presentation.html       # Reveal.js presentation
-│
-├── reports/
-│   ├── fdtd_report.pdf              # Project report
-│   └── gpu_optimization_report.tex
-│
-└── README.md
+Browser (canvas UI)  ⇄  WebSocket  ⇄  FastAPI on the GPU server  ⇄  CuPy kernels
 ```
 
----
+## Features
 
-## Quick Start
+- **Yee-grid TM-mode FDTD** (Ez, Hx, Hy), leap-frog, CFL-limited dt
+- **CPML absorbing boundaries** (Taflove/Gedney recursive convolution) or
+  closed PEC cavity
+- **Materials**: per-cell lossy dielectrics (ε_r, σ), magnetics (μ_r), and
+  PEC obstacles — including obstacles painted live in the browser
+- **Sources**: Gaussian, differentiated Gaussian, ramped CW
+- **Diagnostics**: batched, sync-free energy monitor and point probes
+- **Pluggable solvers**: algorithms register by name; the UI picks them up
 
-### Run on Google Colab (no setup needed)
+## Layout
 
-Open any notebook in `notebooks/` and click the Colab badge, or upload to Colab manually.
+```
+src/fdtd/            the package
+  backend.py         CuPy↔NumPy switch (HAVE_GPU, xp, to_host, ...)
+  grid.py            Yee grid + CFL dt
+  materials.py       per-cell Ca/Cb/Db update coefficients  ← extend materials here
+  sources.py         waveform generators                    ← extend sources here
+  boundaries.py      PEC / CPML profile builder
+  kernels/tm2d.cu    raw CUDA kernels (material + CPML aware)
+  solvers/           registry + TM2D solver (GPU & CPU paths) ← new algorithms here
+  diagnostics.py     energy monitor, field probes
+  simulation.py      Simulation facade + JSON-friendly SimConfig
+server/app.py        FastAPI + WebSocket frame streaming
+frontend/index.html  buildless browser UI (canvas, obstacle painting)
+examples/            headless run scripts
+tests/               physics regression tests (run on CPU or GPU)
+archive/             the original course project (notebooks, reports, demos)
+```
 
-### Run the video generator locally
+## Install
 
 ```bash
-# With GUI (draw your own obstacle)
-python video_generator/fdtd_video_generator.py
+# On the GPU server (pick the cupy build matching your CUDA toolkit):
+pip install -e ".[gpu,server]"
 
-# Without GUI (preset circle obstacle)
-python video_generator/fdtd_video_generator.py --no-gui
+# CPU-only development machine:
+pip install -e ".[server,dev]"
 ```
 
-Requires: `numpy`, `matplotlib`, `ffmpeg`
+## Run
 
----
+```bash
+# Web UI — start on the GPU server, open http://<server>:8000/
+uvicorn server.app:app --host 0.0.0.0 --port 8000
 
-## Key Technical Insights
+# Headless examples
+python examples/vacuum_pulse_pec.py
+python examples/dielectric_slab_cpml.py
 
-### Why each optimization layer matters
+# Tests
+pytest
+```
 
-| Transition | What's removed | Speedup |
-|-----------|---------------|:---:|
-| Loops → NumPy | Python interpreter per element | 259x |
-| NumPy → Warp GPU | CPU serial execution | 3.2x |
-| Warp v1 → v2 | Python wrapper object creation | 1.9x |
-| Warp → CuPy | Warp dispatch overhead | 3.5x |
-| CuPy → CUDA C | Python interpreter per step | 1.7x |
+The backend is chosen automatically: CuPy if a CUDA device is visible,
+NumPy otherwise (`/api/info` and the UI header show which).
 
-### Why float32 on GPU, float64 on CPU?
+## Using the library
 
-GPU float32 throughput is 2x float64 (32x on T4). The FDTD discretization error (~dx^2 = 10^-6) exceeds float32 rounding (~10^-7), so extra precision is wasted. Verified: max relative diff = 2.25e-6.
+```python
+from fdtd import Simulation, SimConfig, MaterialGrid
+from fdtd.grid import Grid
 
-### Why not shared memory at 200x200?
+cfg = SimConfig(nx=400, ny=400, n_steps=3000, boundary="cpml", npml=10)
+grid = Grid(nx=cfg.nx, ny=cfg.ny)
 
-Working set (480 KB) fits entirely in L2 cache (4 MB). Shared memory provides no benefit when L2 already serves as automatic cache. At 1000x1000 (11.7 MB > L2), shared memory helps.
+materials = (MaterialGrid(grid)
+             .add_rect(220, 40, 260, 360, eps_r=4.0)     # dielectric slab
+             .add_circle(150, 280, 20, pec=True))        # metal cylinder
 
-### Why (8, 32) block shape?
+sim = Simulation(cfg, materials=materials).run()
+steps, energy = sim.energy.values()
+```
 
-32 threads in the j-direction = one full warp reading consecutive memory addresses = coalesced access = 100% bandwidth utilization. A (16, 16) block wastes 50% of bandwidth due to strided access across rows.
+## Extending
 
----
+- **New material behaviour** (non-dispersive): fill arrays in
+  `MaterialGrid` — the kernels only see the compiled `Ca/Cb/Db`
+  coefficients, so no kernel changes are needed.
+- **New algorithm** (TE mode, 3D, dispersive ADE, higher order): subclass
+  `Solver`, decorate with `@register_solver("name")`, ship its kernels as
+  a new `.cu` file. The server and frontend list solvers dynamically.
+- **New source**: subclass `Source` and add it to `SOURCE_TYPES`.
 
-## Course
+Two invariants keep the GPU path fast — new code should preserve them:
 
-**IDC 606 — Fast Computational Hydrodynamics**  
-Department of Industrial Design, IIT Kanpur  
-Instructor: Prof. Mahendra K. Verma  
-Semester: Jan-May 2026
+1. **Nothing leaves the device inside the step loop.** Frames and energy
+   samples are computed on the GPU and transferred in batches.
+2. **The CPU path is the reference.** Every kernel has a vectorized NumPy
+   twin, kept index-for-index identical and cross-checked in tests.
+
+## Roadmap
+
+- [ ] Dispersive materials (Drude/Lorentz via ADE solver)
+- [ ] TE-mode / full-vector 2D, then 3D solver
+- [ ] TF/SF plane-wave source
+- [ ] Multi-GPU domain decomposition

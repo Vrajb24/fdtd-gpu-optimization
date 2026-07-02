@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fdtd-sim"
+version = "0.1.0"
+description = "Modular GPU-first (CuPy) FDTD electromagnetic simulator with a web frontend"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [
+  { name = "Vraj Patel" },
+  { name = "Vardhman Dwivedi" },
+]
+dependencies = ["numpy>=1.26"]
+
+[project.optional-dependencies]
+# Pick the cupy build matching the server's CUDA toolkit.
+gpu = ["cupy-cuda12x"]
+server = ["fastapi", "uvicorn[standard]"]
+dev = ["pytest"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"fdtd.kernels" = ["*.cu"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

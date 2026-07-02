@@ -5,3 +5,8 @@ __pycache__/
 PROMPT_FOR_CLAUDE_PPT.md
 .DS_Store
 *.swp
+.venv/
+*.egg-info/
+energy_decay.png
+reading-material/
+new_source/

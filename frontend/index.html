@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>fdtd-sim</title>
+<style>
+  :root { --bg:#0f1420; --panel:#1a2233; --text:#dce3f0; --accent:#4da3ff; --dim:#8593ad; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text);
+         font:14px/1.45 system-ui, sans-serif; }
+  header { padding:10px 18px; background:var(--panel); display:flex;
+           justify-content:space-between; align-items:baseline; }
+  header h1 { font-size:16px; margin:0; }
+  #backend { color:var(--dim); font-size:12px; }
+  main { display:flex; gap:16px; padding:16px; flex-wrap:wrap; }
+  #controls { background:var(--panel); border-radius:10px; padding:14px;
+              width:250px; display:flex; flex-direction:column; gap:9px; }
+  label { display:flex; justify-content:space-between; align-items:center;
+          gap:8px; color:var(--dim); font-size:12px; }
+  input, select { background:#101827; color:var(--text);
+          border:1px solid #2b3650; border-radius:5px; padding:4px 6px; width:110px; }
+  button { background:var(--accent); border:0; color:#04101f; font-weight:600;
+           border-radius:6px; padding:7px 0; cursor:pointer; }
+  button.secondary { background:#2b3650; color:var(--text); }
+  button:disabled { opacity:.4; cursor:default; }
+  #view { display:flex; flex-direction:column; gap:10px; }
+  canvas#field { background:#000; border-radius:8px; cursor:crosshair;
+                 image-rendering:pixelated; }
+  canvas#energy { background:var(--panel); border-radius:8px; }
+  #status { color:var(--dim); font-size:12px; }
+  .hint { font-size:11px; color:var(--dim); }
+  #compat { display:flex; flex-direction:column; gap:4px; }
+  .issue { font-size:11px; border-radius:5px; padding:5px 7px; line-height:1.35; }
+  .issue.error { background:#3d1420; color:#ff9daf; border:1px solid #7a2437; }
+  .issue.warning { background:#3a2f12; color:#ffd98a; border:1px solid #7a6224; }
+</style>
+</head>
+<body>
+<header>
+  <h1>fdtd-sim — 2D TM FDTD</h1>
+  <span id="backend">connecting…</span>
+</header>
+<main>
+  <div id="controls">
+    <label>Grid N×N <input id="n" type="number" value="240" min="32" max="2048" step="16"></label>
+    <label>Steps <input id="steps" type="number" value="4000" min="100" step="100"></label>
+    <label>Boundary
+      <select id="boundary"><option value="cpml">CPML (open)</option>
+                            <option value="pec">PEC (cavity)</option></select></label>
+    <label>PML cells <input id="npml" type="number" value="10" min="4" max="30"></label>
+    <label>Solver
+      <select id="solver"><option value="tm2d">TM2D (Yee)</option>
+                          <option value="tm2d_lorentz">TM2D Lorentz (ADE)</option>
+                          <option value="tm2d_o4">TM2D 4th-order</option></select></label>
+    <label>Scene
+      <select id="scene"><option value="empty">Vacuum</option>
+                         <option value="dielectric_slab">Dielectric slab</option>
+                         <option value="lorentz_slab">Lorentz slab (20 GHz)</option>
+                         <option value="lossy_block">Lossy block</option>
+                         <option value="pec_cylinder">PEC cylinder</option></select></label>
+    <label>Source
+      <select id="source"><option value="diff_gaussian">Diff. Gaussian</option>
+                          <option value="gaussian">Gaussian</option>
+                          <option value="modulated">Modulated Gaussian</option>
+                          <option value="cw">Continuous wave</option>
+                          <option value="tfsf">TF/SF plane wave</option></select></label>
+    <label id="freqrow" style="display:none">Freq (GHz)
+      <input id="freq" type="number" value="15" min="1" max="60" step="1"></label>
+    <label id="anglerow" style="display:none">Angle (deg)
+      <input id="angle" type="number" value="0" min="-180" max="180" step="5"></label>
+    <label>Field
+      <select id="fieldsel"><option>Ez</option><option>Hx</option><option>Hy</option></select></label>
+    <label>Steps/frame <input id="spf" type="number" value="8" min="1" max="200"></label>
+    <button id="start">Start</button>
+    <button id="pause" class="secondary" disabled>Pause</button>
+    <button id="clear" class="secondary">Clear obstacles</button>
+    <div id="compat"></div>
+    <div class="hint">Drag on the field view before (or while paused) to paint
+      PEC obstacles. They are sent on Start.</div>
+  </div>
+  <div id="view">
+    <canvas id="field" width="600" height="600"></canvas>
+    <canvas id="energy" width="600" height="120"></canvas>
+    <div id="status">idle</div>
+  </div>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const fieldCv = $("field"), fctx = fieldCv.getContext("2d");
+const energyCv = $("energy"), ectx = energyCv.getContext("2d");
+
+let ws = null, running = false, paused = false;
+let gridN = 240;
+let pecMask = new Uint8Array(gridN * gridN);
+let lastFrame = null;          // {step, fx, fy, data}
+let frameCount = 0, lastFpsT = performance.now(), fps = 0;
+
+/* ---------- colormap (RdBu-like diverging) ---------- */
+const LUT = new Uint8ClampedArray(256 * 3);
+for (let v = 0; v < 256; v++) {
+  const t = v / 255, o = v * 3;
+  if (t < 0.5) { const s = t * 2;
+    LUT[o]=59+s*187; LUT[o+1]=76+s*148; LUT[o+2]=192+s*63;
+  } else { const s = (t - 0.5) * 2;
+    LUT[o]=246-s*68; LUT[o+1]=224-s*190; LUT[o+2]=255-s*218;
+  }
+}
+
+/* ---------- websocket ---------- */
+function connect() {
+  ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
+  ws.binaryType = "arraybuffer";
+  ws.onopen = async () => {
+    const info = await (await fetch("/api/info")).json();
+    $("backend").textContent = `${info.backend} · ${info.device}`;
+  };
+  ws.onclose = () => { $("backend").textContent = "disconnected — retrying…";
+                       setTimeout(connect, 1500); };
+  ws.onmessage = ev => {
+    if (typeof ev.data === "string") { handleJson(JSON.parse(ev.data)); return; }
+    const dv = new DataView(ev.data);
+    lastFrame = { step: dv.getInt32(0, true), fx: dv.getInt32(4, true),
+                  fy: dv.getInt32(8, true), scale: dv.getFloat32(12, true),
+                  data: new Uint8Array(ev.data, 16) };
+    frameCount++;
+    const now = performance.now();
+    if (now - lastFpsT > 1000) {
+      fps = frameCount * 1000 / (now - lastFpsT);
+      frameCount = 0; lastFpsT = now;
+    }
+    drawFrame();
+    $("status").textContent =
+      `step ${lastFrame.step} · ${fps.toFixed(0)} fps · |max| ${lastFrame.scale.toExponential(2)}`;
+  };
+}
+function handleJson(m) {
+  if (m.type === "energy") drawEnergy(m.steps, m.values);
+  else if (m.type === "done") { running = false; setButtons();
+    $("status").textContent += " · finished"; }
+  else if (m.type === "error" && m.issues) { running = false; setButtons();
+    renderIssues(m.issues); }
+  else if (m.type === "status" && m.state) setButtons();
+}
+
+/* ---------- compatibility ---------- */
+function renderIssues(issues) {
+  const box = $("compat");
+  box.innerHTML = "";
+  let hasError = false;
+  for (const it of issues) {
+    if (it.severity === "error") hasError = true;
+    const d = document.createElement("div");
+    d.className = `issue ${it.severity}`;
+    d.textContent = `${it.severity === "error" ? "✕" : "⚠"} ${it.message}`;
+    box.appendChild(d);
+  }
+  $("start").disabled = hasError;
+  return hasError;
+}
+let checkTimer = null;
+function scheduleCheck() {
+  clearTimeout(checkTimer);
+  checkTimer = setTimeout(async () => {
+    try {
+      const r = await fetch("/api/check", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ config: currentConfig(),
+          pec_mask_b64: pecMask.some(v => v) ? b64(pecMask) : null }),
+      });
+      renderIssues((await r.json()).issues);
+    } catch (e) { /* server unreachable; leave panel as-is */ }
+  }, 250);
+}
+function currentConfig() {
+  const src = $("source").value;
+  const params = {};
+  if (src === "cw" || src === "modulated")
+    params.frequency = parseFloat($("freq").value) * 1e9;
+  if (src === "tfsf") {
+    params.angle_deg = parseFloat($("angle").value);
+    params.waveform_type = "modulated";
+    params.waveform_params = { frequency: parseFloat($("freq").value) * 1e9 };
+  }
+  return {
+    nx: parseInt($("n").value), ny: parseInt($("n").value),
+    n_steps: parseInt($("steps").value),
+    solver: $("solver").value,
+    scene: $("scene").value,
+    boundary: $("boundary").value,
+    npml: parseInt($("npml").value),
+    source_type: src,
+    source_params: params,
+  };
+}
+
+/* ---------- rendering ---------- */
+const off = document.createElement("canvas"), offctx = off.getContext("2d");
+function drawFrame() {
+  if (!lastFrame) return;
+  const { fx, fy, data } = lastFrame;
+  off.width = fx; off.height = fy;
+  const img = offctx.createImageData(fx, fy);
+  const px = img.data;
+  const maskDs = Math.max(1, Math.round(gridN / fx));
+  for (let i = 0; i < fx; i++) {
+    for (let j = 0; j < fy; j++) {
+      const v = data[i * fy + j];
+      const p = ((fy - 1 - j) * fx + i) * 4;   // y-up display
+      const gi = Math.min(gridN - 1, i * maskDs), gj = Math.min(gridN - 1, j * maskDs);
+      if (pecMask[gi * gridN + gj]) { px[p]=40; px[p+1]=44; px[p+2]=52; }
+      else { const o = v * 3; px[p]=LUT[o]; px[p+1]=LUT[o+1]; px[p+2]=LUT[o+2]; }
+      px[p + 3] = 255;
+    }
+  }
+  offctx.putImageData(img, 0, 0);
+  fctx.imageSmoothingEnabled = false;
+  fctx.drawImage(off, 0, 0, fieldCv.width, fieldCv.height);
+}
+function drawEnergy(steps, values) {
+  ectx.clearRect(0, 0, energyCv.width, energyCv.height);
+  if (values.length < 2) return;
+  const logs = values.map(v => Math.log10(Math.max(v, 1e-32)));
+  const lo = Math.min(...logs), hi = Math.max(...logs) + 1e-9;
+  ectx.strokeStyle = "#4da3ff"; ectx.lineWidth = 1.5; ectx.beginPath();
+  logs.forEach((l, k) => {
+    const x = k / (logs.length - 1) * (energyCv.width - 12) + 6;
+    const y = energyCv.height - 8 - (l - lo) / (hi - lo) * (energyCv.height - 16);
+    k ? ectx.lineTo(x, y) : ectx.moveTo(x, y);
+  });
+  ectx.stroke();
+  ectx.fillStyle = "#8593ad"; ectx.font = "10px system-ui";
+  ectx.fillText(`energy (log) · last ${values.length} samples`, 8, 12);
+}
+
+/* ---------- obstacle painting ---------- */
+let painting = false;
+fieldCv.addEventListener("pointerdown", e => { painting = true; paint(e); });
+window.addEventListener("pointerup", () => painting = false);
+fieldCv.addEventListener("pointermove", e => painting && paint(e));
+function paint(e) {
+  if (running && !paused) return;
+  const r = fieldCv.getBoundingClientRect();
+  const gi = Math.floor((e.clientX - r.left) / r.width * gridN);
+  const gj = Math.floor((1 - (e.clientY - r.top) / r.height) * gridN);
+  const brush = Math.max(2, Math.round(gridN / 60));
+  for (let a = -brush; a <= brush; a++)
+    for (let b = -brush; b <= brush; b++) {
+      if (a * a + b * b > brush * brush) continue;
+      const x = gi + a, y = gj + b;
+      if (x >= 0 && x < gridN && y >= 0 && y < gridN)
+        pecMask[x * gridN + y] = e.buttons === 2 ? 0 : 1;
+    }
+  drawFrame() || drawMaskOnly();
+}
+fieldCv.addEventListener("contextmenu", e => e.preventDefault());
+function drawMaskOnly() {
+  if (lastFrame) return;
+  const img = fctx.createImageData(fieldCv.width, fieldCv.height);
+  const px = img.data, W = fieldCv.width, H = fieldCv.height;
+  for (let x = 0; x < W; x++) for (let y = 0; y < H; y++) {
+    const gi = Math.floor(x / W * gridN), gj = Math.floor((1 - y / H) * gridN);
+    const p = (y * W + x) * 4;
+    const on = pecMask[gi * gridN + gj];
+    px[p] = on ? 90 : 8; px[p+1] = on ? 96 : 12; px[p+2] = on ? 110 : 22; px[p+3] = 255;
+  }
+  fctx.putImageData(img, 0, 0);
+}
+
+/* ---------- controls ---------- */
+function setButtons() {
+  $("start").textContent = running ? "Restart" : "Start";
+  $("pause").disabled = !running;
+  $("pause").textContent = paused ? "Resume" : "Pause";
+}
+function b64(bytes) {
+  let s = ""; const CH = 0x8000;
+  for (let i = 0; i < bytes.length; i += CH)
+    s += String.fromCharCode.apply(null, bytes.subarray(i, i + CH));
+  return btoa(s);
+}
+$("start").onclick = () => {
+  const n = parseInt($("n").value);
+  if (n !== gridN) {  // grid changed: rescale mask by nearest neighbour
+    const old = pecMask, oldN = gridN;
+    gridN = n; pecMask = new Uint8Array(n * n);
+    for (let i = 0; i < n; i++) for (let j = 0; j < n; j++)
+      pecMask[i * n + j] =
+        old[Math.floor(i * oldN / n) * oldN + Math.floor(j * oldN / n)];
+  }
+  lastFrame = null;
+  ws.send(JSON.stringify({
+    cmd: "start",
+    field: $("fieldsel").value,
+    steps_per_frame: parseInt($("spf").value),
+    config: currentConfig(),
+    pec_mask_b64: pecMask.some(v => v) ? b64(pecMask) : null,
+  }));
+  running = true; paused = false; setButtons();
+};
+
+/* source-specific inputs + live compat check on any control change */
+function syncRows() {
+  const s = $("source").value;
+  $("freqrow").style.display =
+    (s === "cw" || s === "modulated" || s === "tfsf") ? "flex" : "none";
+  $("anglerow").style.display = s === "tfsf" ? "flex" : "none";
+}
+for (const id of ["n", "steps", "boundary", "npml", "solver", "scene",
+                  "source", "freq", "angle"]) {
+  $(id).addEventListener("change", () => { syncRows(); scheduleCheck(); });
+}
+syncRows(); scheduleCheck();
+$("pause").onclick = () => {
+  paused = !paused;
+  ws.send(JSON.stringify({ cmd: paused ? "pause" : "resume" }));
+  setButtons();
+};
+$("clear").onclick = () => { pecMask.fill(0); lastFrame ? drawFrame() : drawMaskOnly(); };
+$("fieldsel").onchange = () =>
+  ws.send(JSON.stringify({ cmd: "field", name: $("fieldsel").value }));
+
+drawMaskOnly();
+connect();
+</script>
+</body>
+</html>
