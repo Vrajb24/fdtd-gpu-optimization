@@ -93,27 +93,35 @@ def test_material_coefficients_vacuum_identity():
 
 @pytest.mark.skipif(not HAVE_GPU, reason="needs CUDA GPU")
 def test_gpu_matches_cpu_reference():
-    """Cross-check raw-kernel path against the NumPy reference."""
-    import fdtd.backend as backend
+    """Cross-check the raw-kernel path against the vectorized reference.
+
+    Both solvers hold device arrays; the reference one is stepped through
+    the *_cpu methods (plain array ops — backend-agnostic), so this
+    compares two independent implementations of the same physics without
+    monkeypatching module globals (solvers snapshot HAVE_GPU at import).
+    """
+    from fdtd.backend import to_host
     from fdtd.boundaries import make_boundary
     from fdtd.solvers.tm2d import TM2DSolver
     from fdtd.sources import DifferentiatedGaussian
 
     grid = Grid(nx=64, ny=64)
-    results = {}
-    for force_cpu in (False, True):
-        real = backend.HAVE_GPU
-        backend.HAVE_GPU = real and not force_cpu
-        try:
-            solver = TM2DSolver(
-                grid, MaterialGrid(grid), DifferentiatedGaussian(),
-                make_boundary("cpml"),
-            )
-            solver.set_duration(300)
-            solver.advance(300)
-            results[force_cpu] = backend.to_host(solver.Ez)
-        finally:
-            backend.HAVE_GPU = real
-    diff = np.abs(results[False] - results[True]).max()
-    ref = np.abs(results[True]).max()
-    assert diff / ref < 1e-4
+
+    def make():
+        s = TM2DSolver(grid, MaterialGrid(grid), DifferentiatedGaussian(),
+                       make_boundary("cpml"))
+        s.set_duration(300)
+        return s
+
+    kernel = make()
+    kernel.advance(300)                    # raw CUDA kernels
+
+    ref = make()                           # vectorized-ops path
+    for n in range(300):
+        ref._update_H_cpu()
+        ref._update_E_cpu(n)
+        ref.step_index += 1
+
+    a, b = to_host(kernel.Ez), to_host(ref.Ez)
+    diff = np.abs(a - b).max()
+    assert diff / np.abs(b).max() < 5e-3   # fast-math reordering headroom

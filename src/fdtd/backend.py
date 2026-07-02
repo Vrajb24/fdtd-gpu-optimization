@@ -35,8 +35,11 @@ def asarray(a, dtype=DTYPE):
 
 
 def to_host(a):
-    """Return a NumPy copy of `a`, whatever backend it lives on."""
-    if HAVE_GPU and isinstance(a, cp.ndarray):
+    """Return a NumPy copy of `a`, whatever backend it lives on.
+
+    Checks the array's actual type rather than the HAVE_GPU flag so it
+    stays correct even if callers monkeypatch HAVE_GPU (tests do)."""
+    if cp is not None and isinstance(a, cp.ndarray):
         return cp.asnumpy(a)
     return np.asarray(a)
 
